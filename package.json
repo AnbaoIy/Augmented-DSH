@@ -22,8 +22,7 @@
     "./package.json": "./package.json"
   },
   "engines": {
-    "node": ">=20",
-    "dsh": ">=0.2.0 <0.3.0"
+    "node": ">=20"
   },
   "files": [
     "lib",
