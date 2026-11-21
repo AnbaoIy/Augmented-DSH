@@ -81,14 +81,14 @@ pnpm pack                                  # 产出 augmented-dsh-<version>.tgz
 mkdir -p ~/.dsh/plugins && mv augmented-dsh-*.tgz ~/.dsh/plugins/
 # 3. 在 profile 里安装
 cd ~/.dsh/profiles/desktop
-pnpm add file:C:/Users/<you>/.dsh/plugins/augmented-dsh-1.0.5.tgz
+pnpm add file:C:/Users/<you>/.dsh/plugins/augmented-dsh-1.0.6.tgz
 ```
 
 或直接改 `~/.dsh/profiles/desktop/package.json` 后在该目录执行 `pnpm install`：
 
 ```json
 {
-  "dependencies": { "augmented-dsh": "file:C:/Users/<you>/.dsh/plugins/augmented-dsh-1.0.5.tgz" },
+  "dependencies": { "augmented-dsh": "file:C:/Users/<you>/.dsh/plugins/augmented-dsh-1.0.6.tgz" },
   "dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "augmented-dsh"] } }
 }
 ```
@@ -102,6 +102,8 @@ dsh plugin --profile desktop add link:C:/path/to/Augmented-DSH
 ```
 
 插件自带 `cordis.patch.yml`，把 `web` 的 `searchProvider` / `fetchProvider` 指向本插件。重启 DSH 后出现「设置 → Augmented DSH」。
+
+插件声明 `engines.dsh: ">=0.2.0 <0.3.0"`，适用于 DSH 0.2.x；宿主版本不满足时安装与启动会直接拒绝，而不是加载一半再出错。
 
 > 不要与 `dsh-webenhance`、`@michengai/dsh-archive-manager` 同时启用：三者争用同一个会话菜单槽位与 web provider id。
 

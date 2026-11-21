@@ -1,6 +1,6 @@
 {
   "name": "augmented-dsh",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Augmented DSH： 会话迁移（含备份与迁移记录恢复）/ 删除增强，以及多平台优先-候补的搜索与抓取替换。",
   "license": "MIT",
   "repository": {
@@ -22,14 +22,16 @@
     "./package.json": "./package.json"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "dsh": ">=0.2.0 <0.3.0"
   },
   "files": [
     "lib",
     "locale",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "assets"
   ],
   "keywords": [
     "deepseek",

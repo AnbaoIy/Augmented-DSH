@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Augmented DSH",
-    "description": "Session deletion and migration with backups and history, drag between workspaces, and multi-platform search and fetch fallback."
+    "description": "Session delete and migrate, import/export, residual cleanup, and multi-platform search and fetch fallback."
   }
 }
