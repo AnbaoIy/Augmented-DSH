@@ -7,12 +7,22 @@
  *   3. 原会话必须被删除，而不是 archiveSession（否则归档列表里会多出一份）。
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { deflateRawSync } from "node:zlib";
 
-import { listMoveHistory, moveSession, moveWorkspace, pruneMoveHistory, restoreSession } from "../lib/session-ops.js";
+import {
+  deleteSession,
+  importSession,
+  listMoveHistory,
+  moveSession,
+  moveWorkspace,
+  pruneMoveHistory,
+  restoreSession,
+} from "../lib/session-ops.js";
 
 /** 迁移记录与备份的落盘根（register-shims.mjs 已把 DSH_HOME 指到临时目录）。 */
 function moverDir() {
@@ -81,37 +91,60 @@ async function makeWorld(options = {}) {
       created.push({ id, options: opts });
       return { id, header: { id } };
     },
-    prepare(id, opts) {
-      prepares.push({ id, options: opts });
-      const header = {
-        version: 4,
-        id,
-        createdAt: opts?.meta?.createdAt ?? 1,
-        cwd: opts?.meta?.cwd,
-        isSeeded: opts?.meta?.isSeeded === true,
-        ...(opts?.meta?.agentPreset === undefined ? {} : { agentPreset: opts.meta.agentPreset }),
-        ...(opts?.meta?.origin === undefined ? {} : { origin: opts.meta.origin }),
-      };
+    prepare(data, opts) {
+      prepares.push({ data, options: opts });
       return {
-        header,
-        inheritedEventCount: opts?.inheritedEventCount ?? 0,
-        snapshotEvents() { return [...(opts?.seed ?? [])]; },
+        header: data.header,
+        inheritedEventCount: data.inheritedEventCount,
+        snapshotEvents() { return [...data.events]; },
       };
     },
     async flush() { flushAll += 1; },
     get() { return undefined; },
   };
 
+  const sessionData = {
+    async create(id, meta, opts) {
+      if (options.failCreate === true) throw new Error("disk full");
+      const header = {
+        version: 4,
+        id,
+        createdAt: meta?.createdAt ?? 1,
+        cwd: meta?.cwd,
+        isSeeded: meta?.isSeeded === true,
+        ...(meta?.agentPreset === undefined ? {} : { agentPreset: meta.agentPreset }),
+        ...(meta?.origin === undefined ? {} : { origin: meta.origin }),
+      };
+      const seed = [...(opts?.seed ?? [])];
+      const record = {
+        header,
+        inheritedEventCount: opts?.inheritedEventCount ?? 0,
+        events: [],
+        flushed: 0,
+        closed: false,
+      };
+      persisted.push(record);
+      return {
+        header,
+        inheritedEventCount: record.inheritedEventCount,
+        events: seed,
+        async flush() { record.events.push(...seed); record.flushed += 1; },
+        async close() { record.closed = true; },
+      };
+    },
+  };
+
   const sessionQuery = {
     async readSession() {
+      const events = options.events ?? [
+        { seq: 0, time: 1, type: "session/start", data: {} },
+        { seq: 1, time: 2, type: "message/user", data: { text: "hi" } },
+        { seq: 2, time: 3, type: "session/title", data: { title: "真实标题", source: "user" } },
+      ];
       return {
         session: { id: "session-old", cwd: source.path, createdAt: 1_700_000_000_000 },
         inheritedEventCount: 0,
-        events: [
-          { seq: 0, time: 1, type: "session/start", data: {} },
-          { seq: 1, time: 2, type: "message/user", data: { text: "hi" } },
-          { seq: 2, time: 3, type: "session/title", data: { title: "真实标题", source: "user" } },
-        ],
+        events,
       };
     },
     // 标题应从日志事件折叠，而不是依赖宿主 readTitle。
@@ -122,20 +155,12 @@ async function makeWorld(options = {}) {
   };
 
   const sessionPersistence = {
-    async locate(header) {
-      // 真实后端按 header.cwd + id 定位；原会话的工件就是 transcript。
-      if (header.id === "session-old") return { path: transcript };
-      return { path: join(root, "target", header.id, "session.v4.jsonl") };
+    async stat(id) {
+      if (id === "session-old") return { header: { id }, location: { path: transcript } };
+      return undefined;
     },
-    async create(header, opts) {
-      if (options.failCreate === true) throw new Error("disk full");
-      const record = { header, inheritedEventCount: opts?.inheritedEventCount ?? 0, events: [], flushed: 0, closed: false };
-      persisted.push(record);
-      return {
-        async append(events) { record.events.push(...events); },
-        async flush() { record.flushed += 1; },
-        async close() { record.closed = true; },
-      };
+    async open() {
+      return { async close() {} };
     },
   };
 
@@ -143,12 +168,12 @@ async function makeWorld(options = {}) {
   const services = {
     workspaceRegistry: registry,
     sessions,
+    sessionData: options.withoutPersistence === true ? undefined : sessionData,
     sessionQuery,
     sessionPersistence: options.withoutPersistence === true ? undefined : sessionPersistence,
     sessionProjectionCache: {
-      async delete() {},
-      coldSnapshot(header, inheritedEventCount, events) {
-        cached.push({ id: header.id, inheritedEventCount, count: events.length });
+      async write(session) {
+        cached.push({ id: session.header.id, count: session.snapshotEvents().length });
       },
     },
     agents: { get() { return undefined; } },
@@ -178,10 +203,10 @@ test("迁移把完整历史写进持久层，并且不把新会话塞进运行�
   // 走 prepare + 持久层，而不是 sessions.create（后者只写内存）。
   assert.equal(world.created.length, 0, "不能再用 sessions.create 造会话");
   assert.equal(world.prepares.length, 1);
-  assert.equal(world.prepares[0].id, result.newSessionId);
-  assert.equal(world.prepares[0].options.meta.cwd, world.target.path);
-  assert.equal(world.prepares[0].options.meta.createdAt, 1_700_000_000_000);
-  assert.equal(world.prepares[0].options.seed.length, 3);
+  assert.equal(world.prepares[0].data.header.id, result.newSessionId);
+  assert.equal(world.prepares[0].data.header.cwd, world.target.path);
+  assert.equal(world.prepares[0].data.header.createdAt, 1_700_000_000_000);
+  assert.equal(world.prepares[0].data.events.length, 3);
 
   // 历史真的落到目标目录，句柄被关闭，后续 resume 才能 open(write)。
   assert.equal(world.persisted.length, 1, "必须调用一次 sessionPersistence.create");
@@ -256,16 +281,16 @@ test("写盘失败时保留原会话，不做半吊子迁移", async () => {
   assert.deepEqual(await readHistory().catch(() => []), []);
 });
 
-test("宿主没有持久化后端时退回纯内存重建", async () => {
+test("宿主没有持久化后端时拒绝重建，不产生半成品", async () => {
   await resetMoverDir();
   const world = await makeWorld({ withoutPersistence: true });
   const result = await moveSession(world.ctx, "session-old", world.target.id);
 
-  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.match(result.error, /没有会话持久化后端/u);
   assert.equal(world.persisted.length, 0);
-  assert.equal(world.created.length, 1);
   assert.equal(world.prepares.length, 0);
-  assert.deepEqual(world.target.sessionIds, [result.newSessionId]);
+  assert.deepEqual(world.target.sessionIds, []);
 });
 
 test("目标工作区不存在时给出可读错误，不创建任何会话", async () => {
@@ -375,7 +400,7 @@ test("超过保留期的记录与备份在启动清理时被删除", async () =>
     }), "utf8");
   }
   await writeFile(join(moverDir(), "history.json"), JSON.stringify([
-    { id: staleId, backupId: staleId, movedAt: "2026-10-10T00:00:00.000Z" },
+    { id: staleId, backupId: staleId, movedAt: "2026-10-01T00:00:00.000Z" },
     { id: freshId, backupId: freshId, movedAt: "2026-10-19T12:00:00.000Z" },
   ]), "utf8");
 
@@ -392,13 +417,155 @@ test("没有记录指向的孤儿备份也会按年龄清掉", async () => {
   const orphanId = "33333333-3333-4333-8333-333333333333";
   await mkdir(join(moverDir(), "backups"), { recursive: true });
   await writeFile(join(moverDir(), "backups", `${orphanId}.json`), "{}", "utf8");
-  // 把文件改成 10 天前。
+  // 把文件改成 20 天前。
   const { utimes } = await import("node:fs/promises");
-  const old = (Date.now() - 10 * 24 * 60 * 60 * 1000) / 1000;
+  const old = (Date.now() - 20 * 24 * 60 * 60 * 1000) / 1000;
   await utimes(join(moverDir(), "backups", `${orphanId}.json`), old, old);
   await writeFile(join(moverDir(), "history.json"), "[]", "utf8");
 
   const result = await pruneMoveHistory();
   assert.equal(result.removedBackups, 1);
   assert.deepEqual(await readdir(join(moverDir(), "backups")), []);
+});
+
+/** 造一个最小 ZIP（deflate），用于验证官方会话日志包的解析。 */
+function makeZip(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, data] of entries) {
+    const nameBytes = Buffer.from(name, "utf8");
+    const compressed = deflateRawSync(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8
+    local.writeUInt16LE(8, 8); // deflate
+    local.writeUInt32LE(0, 14); // crc 不参与解析
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    local.writeUInt16LE(0, 28);
+    locals.push(local, nameBytes, compressed);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(0, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBytes);
+    offset += 30 + nameBytes.length + compressed.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(directory.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...locals, directory, eocd]);
+}
+
+test("官方 ZIP 导入：主会话 + 图片 + 通用文件重建到目标工作区", async () => {
+  await resetMoverDir();
+  const world = await makeWorld();
+  const logLines = [
+    JSON.stringify({
+      type: "session",
+      version: 4,
+      id: "session-exported",
+      createdAt: 1_700_000_000_000,
+      cwd: "C:/old",
+      isSeeded: false,
+      delegationDepth: 0,
+    }),
+    JSON.stringify({ seq: 0, time: 1, type: "session/start", data: {} }),
+    JSON.stringify({ seq: 1, time: 2, type: "session/title", data: { title: "导入标题", source: "user" } }),
+  ].join("\n") + "\n";
+  const image = Buffer.from("normalized-image-bytes");
+  const imageHash = createHash("sha256").update(image).digest("hex");
+  const file = Buffer.from("file-body");
+  const fileHash = createHash("sha256").update(file).digest("hex");
+  const zip = makeZip([
+    ["session.v4.jsonl", Buffer.from(logLines, "utf8")],
+    [`media/sha256:${imageHash}.png`, image],
+    [`files/${fileHash.slice(0, 2)}/${fileHash}/note.txt`, file],
+  ]);
+
+  const result = await importSession(world.ctx, world.target.id, zip);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.title, "导入标题");
+  assert.equal(result.events, 2);
+  assert.equal(result.images, 1);
+  assert.equal(result.files, 1);
+  assert.deepEqual(world.target.sessionIds, [result.sessionId]);
+  const record = world.persisted.at(-1);
+  assert.equal(record.header.cwd, world.target.path);
+  assert.equal(record.header.version, 4);
+  assert.equal(record.events.length, 2);
+  assert.equal(record.closed, true);
+
+  const attachmentRoot = join(process.env.DSH_HOME, "attachments", "v1");
+  assert.deepEqual(
+    await readFile(join(attachmentRoot, "objects", imageHash.slice(0, 2), imageHash)),
+    image,
+  );
+  assert.deepEqual(
+    await readFile(join(attachmentRoot, "file-objects", fileHash.slice(0, 2), fileHash)),
+    file,
+  );
+  assert.deepEqual(
+    await readFile(join(attachmentRoot, "files", fileHash.slice(0, 2), fileHash, "note.txt")),
+    file,
+  );
+});
+
+test("删除会话：按 stat 定位并清掉转录、工作区记账与归档/置顶", async () => {
+  await resetMoverDir();
+  const world = await makeWorld();
+  const unpinned = [];
+  const unarchived = [];
+  world.ctx.get("workspaceRegistry").unpinSession = async (id) => { unpinned.push(id); };
+  world.ctx.get("workspaceRegistry").unarchiveSession = async (id) => { unarchived.push(id); };
+
+  const result = await deleteSession(world.ctx, "session-old");
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.backupId.length > 0, true);
+  await assert.rejects(readFile(world.transcript));
+  assert.deepEqual(world.source.sessionIds, []);
+  assert.deepEqual(unpinned, ["session-old"]);
+  assert.deepEqual(unarchived, ["session-old"]);
+  assert.equal(world.removedNotifications.some((item) => item.name === "api-session/removed"), true);
+  const history = await readHistory();
+  assert.equal(history[0].kind, "delete");
+});
+
+test("迁移会追加 workspace-root/change，把有效工作目录改到目标工作区", async () => {
+  await resetMoverDir();
+  const world = await makeWorld({
+    events: [
+      { seq: 0, time: 1, type: "session/start", data: {} },
+      { seq: 1, time: 2, type: "session/title", data: { title: "真实标题", source: "user" } },
+      { seq: 2, time: 3, type: "workspace-root/change", data: { cwd: "C:/old-root" } },
+    ],
+  });
+  const result = await moveSession(world.ctx, "session-old", world.target.id);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const record = world.persisted.at(-1);
+  assert.equal(record.events.length, 4);
+  assert.equal(record.events.at(-1).type, "workspace-root/change");
+  assert.equal(record.events.at(-1).data.cwd, world.target.path);
+  assert.equal(record.events.at(-1).seq, 3);
 });

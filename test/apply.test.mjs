@@ -334,12 +334,12 @@ test("宿主没有 web 服务时插件仍能加载，只失去搜索替换", () 
     "/augmented-dsh/delete-history",
     "/augmented-dsh/restore-session",
     "/augmented-dsh/list-workspaces",
+    "/augmented-dsh/search-state",
     "/augmented-dsh/health",
     "/augmented-dsh/list-residual",
     "/augmented-dsh/restore-residual",
     "/augmented-dsh/delete-residual",
     "/augmented-dsh/list-sessions",
-    "/augmented-dsh/export-session",
     "/augmented-dsh/import-session",
   ]);
   assert.equal(typeof dispose, "function");
@@ -367,4 +367,72 @@ test("抓取遇到 404 时直接返回结果，不降级再花一次额度", asy
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("搜索开关生效时接管 web；官方页改选其他源后自动关闭开关", async () => {
+  const calls = [];
+  const listeners = new Map();
+  const webForm = {
+    ns: "web",
+    revision: 1,
+    value: { searchProvider: undefined, fetchProvider: "http" },
+  };
+  const ownForm = {
+    ns: "augmented-dsh",
+    revision: 1,
+    value: { enableSearch: true, enableFetch: true },
+  };
+  const settings = {
+    describe() { return [webForm, ownForm]; },
+    async update(ns, patch, revision) {
+      calls.push({ op: "update", ns, patch, revision });
+      if (ns === "web") Object.assign(webForm.value, patch);
+      if (ns === "augmented-dsh") Object.assign(ownForm.value, patch);
+      webForm.revision += 1;
+      ownForm.revision += 1;
+    },
+    async mutate(ns, ops, revision) {
+      calls.push({ op: "mutate", ns, ops, revision });
+      if (ns === "web") {
+        for (const op of ops) if (op.op === "unset") delete webForm.value[op.path[0]];
+      }
+      webForm.revision += 1;
+    },
+  };
+  const web = {
+    searchProviders: new Map(),
+    fetchProviders: new Map(),
+    registerSearchProvider(provider) { this.searchProviders.set(provider.id, provider); return () => {}; },
+    registerFetchProvider(provider) { this.fetchProviders.set(provider.id, provider); return () => {}; },
+  };
+  const ctx = {
+    get(name) {
+      if (name === "settings") return settings;
+      if (name === "credentials") return { resolve: async () => undefined };
+      return undefined;
+    },
+    inject(keys, callback) {
+      if (keys.includes("web") || keys.includes("settings")) callback(ctx);
+      return () => {};
+    },
+    on(name, listener) { listeners.set(name, listener); return () => {}; },
+    logger: { warn() {} },
+    web,
+  };
+  const dispose = apply(ctx, makeConfig({ parallelApiKey: field("p-key") }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const takeover = calls.find((call) => call.op === "update" && call.ns === "web");
+  assert.deepEqual(takeover?.patch, {
+    searchProvider: "augmented-dsh",
+    fetchProvider: "augmented-dsh",
+  });
+
+  // 官方设置页把搜索改到别家并保存。
+  webForm.value.searchProvider = "tavily";
+  listeners.get("settings/document-updated")?.("web");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const autoOff = calls.find((call) => call.op === "update" && call.ns === "augmented-dsh");
+  assert.deepEqual(autoOff?.patch, { enableSearch: false, enableFetch: false });
+  await dispose();
 });

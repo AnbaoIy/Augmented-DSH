@@ -5,7 +5,9 @@ import { checkFeatures, evaluateHealth } from "../lib/health.js";
 /** 完整能力的宿主。 */
 function healthyCtx() {
   const services = {
-    sessionPersistence: { create() {}, list() {} },
+    sessionPersistence: { create() {}, list() {}, stat() {} },
+    sessionData: { create() {} },
+    sessions: { prepare() {} },
     workspaceRegistry: { list() {}, get() {} },
     sessionQuery: {},
     sessionProjectionCache: {},
@@ -26,7 +28,9 @@ function noPersistenceCtx() {
 /** 缺 web 服务的宿主。 */
 function noWebCtx() {
   const services = {
-    sessionPersistence: { create() {}, list() {} },
+    sessionPersistence: { create() {}, list() {}, stat() {} },
+    sessionData: { create() {} },
+    sessions: { prepare() {} },
     workspaceRegistry: { list() {}, get() {} },
     sessionQuery: {},
     sessionProjectionCache: {},
