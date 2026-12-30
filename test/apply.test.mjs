@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { apply, Config, inject, name, PROVIDER_ID } from "../lib/index.js";
-import { parseChain } from "../lib/chain.js";
+import { hasDeepSeekSearchApi, parseChain } from "../lib/chain.js";
 import { PLATFORMS, platformMeta } from "../lib/platforms.js";
 
 /** cordis 交给 apply 的 config 里，叶子字段是 reactive 的。 */
@@ -73,8 +73,10 @@ test("apply 各注册一个搜索与抓取提供方", () => {
   assert.equal(typeof dispose, "function");
 });
 
-test("平台表只有 DeepSeek 官方 + 三个第三方平台", () => {
-  assert.deepEqual(PLATFORMS.map((platform) => platform.id), ["deepseek", "parallel", "tavily", "firecrawl"]);
+test("平台表为 DeepSeek 官方 + 五个第三方平台", () => {
+  assert.deepEqual(PLATFORMS.map((platform) => platform.id), [
+    "deepseek", "parallel", "tavily", "firecrawl", "tinyfish", "exa",
+  ]);
 });
 
 test("只有 DeepSeek 官方标为宿主托管，其余都要自己配 key", () => {
@@ -98,6 +100,8 @@ test("parseChain 丢弃未知平台、去重、保留顺序", () => {
   assert.deepEqual(parseChain("tavily,,tavily,unknown,firecrawl", "deepseek"), ["tavily", "firecrawl"]);
   assert.deepEqual(parseChain("", "deepseek,tavily"), ["deepseek", "tavily"]);
   assert.deepEqual(parseChain(undefined, "deepseek,parallel"), ["deepseek", "parallel"]);
+  assert.deepEqual(parseChain("", ""), []);
+  assert.deepEqual(parseChain("  ", undefined), []);
 });
 
 test("DeepSeek 官方直接委托内置 provider，不再自己解析 key", async () => {
@@ -156,6 +160,37 @@ test("内置 provider 不可用时换候补平台", async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("搜索链为空时回退宿主默认 provider，而不是报错", async () => {
+  const seen = [];
+  const { ctx } = makeCtx({
+    deepseekSearch: {
+      id: "deepseek-official",
+      available: () => true,
+      async search(request) {
+        seen.push(request.query);
+        return { sources: [{ url: "https://default.example" }], truncated: false };
+      },
+    },
+  });
+  apply(ctx, makeConfig({
+    searchChain: field(""),
+    tavilyApiKey: field("tvly"),
+  }));
+  const provider = ctx.web.searchProviders.get("augmented-dsh");
+  const result = await provider.search({ query: "hello" });
+  assert.deepEqual(seen, ["hello"]);
+  assert.equal(result.sources[0].url, "https://default.example");
+});
+
+test("hasDeepSeekSearchApi 只在宿主 deepseek-search-api 可用时为真", () => {
+  const provider = (available) => ({ id: "deepseek-search-api", available });
+  assert.equal(hasDeepSeekSearchApi({ web: { searchProviders: new Map() } }), false);
+  assert.equal(hasDeepSeekSearchApi({ web: { searchProviders: new Map([["deepseek-search-api", provider(() => false)]]) } }), false);
+  assert.equal(hasDeepSeekSearchApi({ web: { searchProviders: new Map([["deepseek-search-api", provider(() => true)]]) } }), true);
+  assert.equal(hasDeepSeekSearchApi({ web: { searchProviders: new Map([["deepseek-search-api", provider(() => { throw new Error("boom"); })]]) } }), false);
+  assert.equal(hasDeepSeekSearchApi(undefined), false);
 });
 
 test("关闭搜索替换后转交宿主其它 provider", async () => {
@@ -304,11 +339,15 @@ test("官方在链首失败时仍然换到候补平台", async () => {
   }
 });
 
-test("推荐平台带提示文案键", () => {
+test("平台额度文案包含总额度与搜索/抓取单次消耗", () => {
   const meta = platformMeta();
-  assert.equal(meta.find((platform) => platform.id === "parallel").tips.search, "tipParallelSearch");
-  assert.equal(meta.find((platform) => platform.id === "tavily").tips.fetch, "tipTavilyFetch");
-  assert.equal(meta.find((platform) => platform.id === "firecrawl").tips.fetch, "tipFirecrawlFetch");
+  for (const id of ["parallel", "tavily", "firecrawl", "tinyfish", "exa"]) {
+    const quota = meta.find((platform) => platform.id === id).quota;
+    assert.match(quota, /搜索.+?\/次/u, `${id} 缺少搜索单次消耗`);
+    assert.match(quota, /抓取.+?\/次/u, `${id} 缺少抓取单次消耗`);
+  }
+  assert.equal(meta.find((platform) => platform.id === "firecrawl").quota, "1,000credits/月；搜索2c/次、抓取1c/次");
+  assert.match(meta.find((platform) => platform.id === "tavily").quota, /抓取0\.2c\/次/u);
 });
 
 test("宿主没有 web 服务时插件仍能加载，只失去搜索替换", () => {

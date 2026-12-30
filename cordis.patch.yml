@@ -1,4 +1,4 @@
-# Augmented-DSH：把会话管理增强与「多平台优先-候补」的搜索/抓取替换装进一个插件。
+# Augmented-DSH：把会话管理增强与「多平台首选-候选」的搜索/抓取替换装进一个插件。
 #
 #   web_search / web_fetch -> 本插件注册的 augmented-dsh provider
 #     开关生效时由 Host 把 web 的 provider 选择切到本插件；关闭时释放，
